@@ -2,13 +2,33 @@
 
 Two GB10 machines serve one 196 GiB DeepSeek model as a pair: the head owns the API and half of every layer, the worker holds the other half, and three watchdogs plus one timer keep the pair alive.
 
-![Architecture](architecture.svg)
-
-The diagram is generated with [Archify](https://github.com/tt-a1i/archify) from [architecture.archify.json](architecture.archify.json). Every box cites the files it describes, pinned to one commit.
+```mermaid
+flowchart LR
+  subgraph b0["Workstation"]
+    gw["Gateway<br/>cluster proxy on 127.0.0.1:8080"]
+  end
+  subgraph b1["Two GB10 nodes, 128 GB unified memory each"]
+    swap["cluster-swap :8010<br/>health, model gate, hold file"]
+    rank0["Rank 0: head (DGX Spark)<br/>TensorFold serve, OpenAI API on the link"]
+    rank1["Rank 1: worker (Ascent GX10)<br/>other half of every layer"]
+    nfs[("Checkpoint on head NVMe<br/>NFSv4 read-only export to the worker")]
+    guard["Thermal and memory guards<br/>both nodes: stop at 89 C or < 1 GiB free"]
+    keep["Keepalive timer<br/>head only, every 2 min, restarts when cool"]
+  end
+  client["Agents and chat clients<br/>on the workstation, no key"]
+  client ==>|"HTTP /v1"| gw
+  gw ==>|"Tailscale, bearer added"| swap
+  swap ==>|"model check, then stream"| rank0
+  rank0 ==>|"RDMA ring, 2 x 200 Gb/s RoCE"| rank1
+  nfs -.->|"NFS volume at /hf"| rank1
+  guard -->|"docker stop or kill"| rank0
+  guard -->|"docker stop or kill"| rank1
+  keep -.->|"start.sh restart"| rank0
+```
 
 ## In six steps
 
-1. **A client calls the gateway.** Agents on the workstation post to `http://127.0.0.1:8080/v1` with no key. `ops/bin/omp-cluster-proxy` adds the cluster bearer and forwards to the head over Tailscale. When a client hangs up, the upstream socket closes so the engine cancels the stream.
+1. **A client calls the gateway.** Agents on the workstation post to `http://127.0.0.1:8080/v1` with no key. The cluster proxy script in `ops/bin/` adds the cluster bearer and forwards to the head over Tailscale. When a client hangs up, the upstream socket closes so the engine cancels the stream.
 2. **cluster-swap gates the request.** On the head, `ops/bin/cluster-swap.py` answers `/health`, refuses traffic while a `THERMAL_QUALIFICATION` hold file exists, checks that the engine's `/v1/models` matches the current profile, then streams the reply.
 3. **Rank 0 serves, rank 1 computes.** The head runs the TensorFold engine with the OpenAI API on its link address only. The two ranks exchange activations over an RDMA ring on both ConnectX-7 rails. If the ring fails, rank 0 exits with status 75 so both restart together.
 4. **The checkpoint lives once.** The head exports its Hugging Face cache over read-only NFSv4 to the worker's address only; the worker writes its own pre-split weight file from it during preparation.

@@ -13,9 +13,31 @@ How the [Kodros](https://kodros.ai) local inference cluster serves DeepSeek-V4.1
 
 Two GB10 machines serve one model as a pair; a gateway, a gate and four watchdogs sit around them.
 
-![Architecture](docs/architecture.svg)
+```mermaid
+flowchart LR
+  subgraph b0["Workstation"]
+    gw["Gateway<br/>cluster proxy on 127.0.0.1:8080"]
+  end
+  subgraph b1["Two GB10 nodes, 128 GB unified memory each"]
+    swap["cluster-swap :8010<br/>health, model gate, hold file"]
+    rank0["Rank 0: head (DGX Spark)<br/>TensorFold serve, OpenAI API on the link"]
+    rank1["Rank 1: worker (Ascent GX10)<br/>other half of every layer"]
+    nfs[("Checkpoint on head NVMe<br/>NFSv4 read-only export to the worker")]
+    guard["Thermal and memory guards<br/>both nodes: stop at 89 C or < 1 GiB free"]
+    keep["Keepalive timer<br/>head only, every 2 min, restarts when cool"]
+  end
+  client["Agents and chat clients<br/>on the workstation, no key"]
+  client ==>|"HTTP /v1"| gw
+  gw ==>|"Tailscale, bearer added"| swap
+  swap ==>|"model check, then stream"| rank0
+  rank0 ==>|"RDMA ring, 2 x 200 Gb/s RoCE"| rank1
+  nfs -.->|"NFS volume at /hf"| rank1
+  guard -->|"docker stop or kill"| rank0
+  guard -->|"docker stop or kill"| rank1
+  keep -.->|"start.sh restart"| rank0
+```
 
-1. **Gateway.** Agents call `127.0.0.1:8080` with no key; `omp-cluster-proxy` adds the cluster bearer and forwards to the head over Tailscale.
+1. **Gateway.** Agents call `127.0.0.1:8080` with no key; the cluster proxy adds the cluster bearer and forwards to the head over Tailscale.
 2. **Gate.** `cluster-swap` on the head answers `/health`, honors a thermal hold file, checks the served model, then streams.
 3. **Pair.** Rank 0 on the DGX Spark serves the OpenAI API; rank 1 on the Ascent GX10 holds the other half of every layer. They meet over an RDMA ring on two 200 Gb/s RoCE rails. One rank stops, both stop.
 4. **Weights once.** The checkpoint lives on the head and is exported read-only over NFS to the worker.
