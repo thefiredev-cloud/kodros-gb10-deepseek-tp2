@@ -1,9 +1,19 @@
 # Architecture
 
-Two GB10 machines serve one model. The head (a DGX Spark) runs rank 0, which owns the API, the vision tower and the
-scheduler. The worker (an ASUS Ascent GX10) runs rank 1, which holds the other half of every layer. The ranks meet over
-an RDMA ring on the ConnectX-7 link twice per layer. Nothing else in the system can serve a token: if either rank stops,
-both stop.
+Two GB10 machines serve one 196 GiB DeepSeek model as a pair: the head owns the API and half of every layer, the worker holds the other half, and three watchdogs plus one timer keep the pair alive.
+
+![Architecture](architecture.svg)
+
+The diagram is generated with [Archify](https://github.com/tt-a1i/archify) from [architecture.archify.json](architecture.archify.json). Every box cites the files it describes, pinned to one commit.
+
+## In six steps
+
+1. **A client calls the gateway.** Agents on the workstation post to `http://127.0.0.1:8080/v1` with no key. `ops/bin/omp-cluster-proxy` adds the cluster bearer and forwards to the head over Tailscale. When a client hangs up, the upstream socket closes so the engine cancels the stream.
+2. **cluster-swap gates the request.** On the head, `ops/bin/cluster-swap.py` answers `/health`, refuses traffic while a `THERMAL_QUALIFICATION` hold file exists, checks that the engine's `/v1/models` matches the current profile, then streams the reply.
+3. **Rank 0 serves, rank 1 computes.** The head runs the TensorFold engine with the OpenAI API on its link address only. The two ranks exchange activations over an RDMA ring on both ConnectX-7 rails. If the ring fails, rank 0 exits with status 75 so both restart together.
+4. **The checkpoint lives once.** The head exports its Hugging Face cache over read-only NFSv4 to the worker's address only; the worker writes its own pre-split weight file from it during preparation.
+5. **Guards stop, never start.** A thermal guard stops both ranks at 89 C for 3 rows; memory guards kill a rank below 1 GiB free. None of them restarts anything.
+6. **One timer restarts.** `ops/bin/dsv41-keepalive` runs every 2 minutes on the head and restarts the pair only when holds are clear, nothing is already starting, both nodes read below 70 C, the last trip is 15 minutes old and fewer than 4 restarts happened in 6 hours.
 
 Addresses below are placeholders: `192.0.2.1` is the head's link address, `192.0.2.2` the worker's.
 
