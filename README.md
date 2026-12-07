@@ -11,23 +11,40 @@ How the [Kodros](https://kodros.ai) local inference cluster serves DeepSeek-V4.1
 
 ## How it works
 
+Two GB10 machines serve one model as a pair; a gateway, a gate and four watchdogs sit around them.
+
 ```mermaid
 flowchart LR
-  subgraph Clients
-    WS[Workstation agents] --> GW[omp-cluster-proxy, 127.0.0.1:8080, adds bearer]
+  subgraph b0["Workstation"]
+    gw["Gateway<br/>cluster proxy on 127.0.0.1:8080"]
   end
-  GW --> SW[cluster-swap.py on head :8010: model gate, health, profile swaps]
-  SW --> H
-  subgraph Pair[Two GB10 nodes, 128 GB unified memory each]
-    H[Head, DGX Spark: TensorFold serve, rank 0, API] <-->|ConnectX-7, 2 x 200 Gb/s RoCE v2| W[Worker, Ascent GX10: rank 1]
+  subgraph b1["Two GB10 nodes, 128 GB unified memory each"]
+    swap["cluster-swap :8010<br/>health, model gate, hold file"]
+    rank0["Rank 0: head (DGX Spark)<br/>TensorFold serve, OpenAI API on the link"]
+    rank1["Rank 1: worker (Ascent GX10)<br/>other half of every layer"]
+    nfs[("Checkpoint on head NVMe<br/>NFSv4 read-only export to the worker")]
+    guard["Thermal and memory guards<br/>both nodes: stop at 89 C or < 1 GiB free"]
+    keep["Keepalive timer<br/>head only, every 2 min, restarts when cool"]
   end
-  H -. NFS checkpoint .-> W
-  G1[spark-thermal-guard, memguard, keepalive] -. stop or restart .-> H & W
+  client["Agents and chat clients<br/>on the workstation, no key"]
+  client ==>|"HTTP /v1"| gw
+  gw ==>|"Tailscale, bearer added"| swap
+  swap ==>|"model check, then stream"| rank0
+  rank0 ==>|"RDMA ring, 2 x 200 Gb/s RoCE"| rank1
+  nfs -.->|"NFS volume at /hf"| rank1
+  guard -->|"docker stop or kill"| rank0
+  guard -->|"docker stop or kill"| rank1
+  keep -.->|"start.sh restart"| rank0
 ```
 
-Static diagram: [docs/architecture.svg](docs/architecture.svg). Step-by-step build: [BUILD.md](BUILD.md).
+1. **Gateway.** Agents call `127.0.0.1:8080` with no key; the cluster proxy adds the cluster bearer and forwards to the head over Tailscale.
+2. **Gate.** `cluster-swap` on the head answers `/health`, honors a thermal hold file, checks the served model, then streams.
+3. **Pair.** Rank 0 on the DGX Spark serves the OpenAI API; rank 1 on the Ascent GX10 holds the other half of every layer. They meet over an RDMA ring on two 200 Gb/s RoCE rails. One rank stops, both stop.
+4. **Weights once.** The checkpoint lives on the head and is exported read-only over NFS to the worker.
+5. **Guards stop.** Thermal guard at 89 C, memory guards below 1 GiB free. None restarts.
+6. **One timer starts.** The keepalive restarts the pair only when both nodes are cool, holds are clear and the restart budget allows.
 
-The engine is TensorFold's native engine running the EXL3 2.9 bpw quantization at TP=2, with an OpenAI-compatible API, a 1,048,576-token context and 8 concurrent streams. A thermal guard stops both ranks at 89 C, a memory guard kills a rank below 1 GiB free, and a keepalive restarts the pair once both nodes are cool.
+The engine is TensorFold's native engine running the EXL3 2.9 bpw quantization at TP=2, with a 1,048,576-token context and 8 concurrent streams. Full walkthrough with request path, storage, control loops and memory budget: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Step-by-step build: [BUILD.md](BUILD.md).
 
 ## Measured (2026-10-27, full client path)
 
